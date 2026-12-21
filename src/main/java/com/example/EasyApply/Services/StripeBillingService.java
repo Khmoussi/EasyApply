@@ -2,16 +2,21 @@ package com.example.EasyApply.Services;
 
 import com.example.EasyApply.billing.PlanType;
 import com.example.EasyApply.billing.SubscriptionStatus;
+import com.example.EasyApply.common.ApiException;
+import com.example.EasyApply.common.ErrorCodes;
 import com.example.EasyApply.domain.AppUser;
 import com.example.EasyApply.domain.Subscription;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stripe.Stripe;
+import com.stripe.exception.InvalidRequestException;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
 import com.stripe.model.Customer;
 import com.stripe.model.Event;
-import com.stripe.model.EventDataObjectDeserializer;
-import com.stripe.model.StripeObject;
+import com.stripe.model.SubscriptionItem;
 import com.stripe.model.checkout.Session;
+import com.stripe.net.RequestOptions;
 import com.stripe.net.Webhook;
 import com.stripe.param.CustomerCreateParams;
 import com.stripe.param.checkout.SessionCreateParams;
@@ -19,19 +24,33 @@ import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
-import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
+/**
+ * Stripe Checkout, Billing Portal and webhooks.
+ *
+ * <p>Configuration (environment): {@code STRIPE_SECRET_KEY}, {@code STRIPE_WEBHOOK_SECRET},
+ * {@code STRIPE_PRICE_STARTER}, {@code STRIPE_PRICE_PRO}. Until they are set, checkout answers
+ * {@code 503 BILLING_NOT_CONFIGURED} and the rest of the product keeps working (trial plan).
+ *
+ * <p>Webhooks never trust the event payload for state: they re-read the subscription from Stripe and
+ * apply its current status. That makes them idempotent, safe against out-of-order delivery and
+ * independent of the webhook endpoint's API version.
+ */
 @Service
 public class StripeBillingService {
 
     private static final Logger log = LoggerFactory.getLogger(StripeBillingService.class);
 
     private final BillingService billingService;
+    private final ObjectMapper objectMapper;
 
     @Value("${easyapply.stripe.secret-key:}")
     private String secretKey;
@@ -45,80 +64,134 @@ public class StripeBillingService {
     @Value("${easyapply.stripe.price-pro:}")
     private String pricePro;
 
+    /** Enable once Stripe Tax is set up in the dashboard (collects the billing address and adds VAT / sales tax). */
+    @Value("${easyapply.stripe.automatic-tax:false}")
+    private boolean automaticTax;
+
     @Value("${easyapply.frontend-url:http://localhost:4200}")
     private String frontendUrl;
 
-    public StripeBillingService(BillingService billingService) {
+    public StripeBillingService(BillingService billingService, ObjectMapper objectMapper) {
         this.billingService = billingService;
+        this.objectMapper = objectMapper;
     }
 
     @PostConstruct
     void init() {
-        if (secretKey != null && !secretKey.isBlank()) {
-            Stripe.apiKey = secretKey;
+        if (hasText(secretKey)) {
+            Stripe.apiKey = secretKey.trim();
+            Stripe.setMaxNetworkRetries(2);
+        }
+        if (!isConfigured()) {
+            log.info("Stripe is not configured yet: checkout is disabled until STRIPE_SECRET_KEY, "
+                    + "STRIPE_PRICE_STARTER and STRIPE_PRICE_PRO are set.");
+        } else if (!hasText(webhookSecret)) {
+            log.warn("STRIPE_WEBHOOK_SECRET is not set: paid plans will not be activated after checkout.");
         }
     }
 
     public boolean isConfigured() {
-        return secretKey != null && !secretKey.isBlank()
-                && priceStarter != null && !priceStarter.isBlank()
-                && pricePro != null && !pricePro.isBlank();
+        return hasText(secretKey) && hasText(priceStarter) && hasText(pricePro);
     }
 
-    @Transactional
-    public String createCheckoutSession(AppUser user, String planName) throws StripeException {
-        if (!isConfigured()) {
-            throw new IllegalStateException("Stripe is not configured");
-        }
-        PlanType plan = PlanType.valueOf(planName.toUpperCase());
-        if (plan == PlanType.TRIAL) {
-            throw new IllegalArgumentException("Cannot checkout TRIAL plan");
-        }
-        String priceId = plan == PlanType.PRO ? pricePro : priceStarter;
-        Subscription sub = billingService.ensureTrialSubscription(user);
-        String customerId = ensureStripeCustomer(user, sub);
+    // ---------------------------------------------------------------- checkout & portal
 
-        String base = frontendUrl.replaceAll("/$", "");
-        SessionCreateParams params = SessionCreateParams.builder()
+    public String createCheckoutSession(AppUser user, String planName) {
+        requireConfigured();
+        PlanType plan = parsePaidPlan(planName);
+        Subscription sub = billingService.getOrRefreshSubscription(user);
+        if (hasText(sub.getStripeSubscriptionId())
+                && (sub.getStatus() == SubscriptionStatus.ACTIVE || sub.getStatus() == SubscriptionStatus.PAST_DUE)) {
+            throw ApiException.conflict(ErrorCodes.ALREADY_SUBSCRIBED,
+                    "You already have an active subscription. Use \"Manage billing\" to change or cancel your plan.");
+        }
+        String customerId = ensureStripeCustomer(user, sub);
+        String base = frontendBase();
+
+        SessionCreateParams.Builder params = SessionCreateParams.builder()
                 .setMode(SessionCreateParams.Mode.SUBSCRIPTION)
                 .setCustomer(customerId)
-                .setSuccessUrl(base + "/pricing?checkout=success")
+                .setClientReferenceId(String.valueOf(user.getId()))
+                .setSuccessUrl(base + "/pricing?checkout=success&session_id={CHECKOUT_SESSION_ID}")
                 .setCancelUrl(base + "/pricing?checkout=cancel")
-                .addLineItem(
-                        SessionCreateParams.LineItem.builder()
-                                .setQuantity(1L)
-                                .setPrice(priceId)
-                                .build()
-                )
+                .setAllowPromotionCodes(true)
+                .addLineItem(SessionCreateParams.LineItem.builder()
+                        .setQuantity(1L)
+                        .setPrice(priceFor(plan))
+                        .build())
+                .setSubscriptionData(SessionCreateParams.SubscriptionData.builder()
+                        .putMetadata("appUserId", String.valueOf(user.getId()))
+                        .putMetadata("plan", plan.name())
+                        .build())
                 .putMetadata("appUserId", String.valueOf(user.getId()))
-                .putMetadata("plan", plan.name())
-                .build();
-
-        Session session = Session.create(params);
-        return session.getUrl();
+                .putMetadata("plan", plan.name());
+        if (automaticTax) {
+            params.setAutomaticTax(SessionCreateParams.AutomaticTax.builder().setEnabled(true).build())
+                    .setCustomerUpdate(SessionCreateParams.CustomerUpdate.builder()
+                            .setAddress(SessionCreateParams.CustomerUpdate.Address.AUTO)
+                            .setName(SessionCreateParams.CustomerUpdate.Name.AUTO)
+                            .build())
+                    .setTaxIdCollection(SessionCreateParams.TaxIdCollection.builder().setEnabled(true).build());
+        }
+        try {
+            return Session.create(params.build()).getUrl();
+        } catch (StripeException e) {
+            throw stripeFailure("create a checkout session", e);
+        }
     }
 
-    @Transactional
-    public String createPortalSession(AppUser user) throws StripeException {
-        if (!isConfigured()) {
-            throw new IllegalStateException("Stripe is not configured");
-        }
+    public String createPortalSession(AppUser user) {
+        requireConfigured();
         Subscription sub = billingService.ensureTrialSubscription(user);
-        String customerId = ensureStripeCustomer(user, sub);
-        String base = frontendUrl.replaceAll("/$", "");
-
+        if (!hasText(sub.getStripeCustomerId())) {
+            throw ApiException.badRequest(ErrorCodes.NO_BILLING_ACCOUNT,
+                    "You don't have a billing account yet. Choose a plan first.");
+        }
         com.stripe.param.billingportal.SessionCreateParams params =
                 com.stripe.param.billingportal.SessionCreateParams.builder()
-                        .setCustomer(customerId)
-                        .setReturnUrl(base + "/pricing")
+                        .setCustomer(sub.getStripeCustomerId())
+                        .setReturnUrl(frontendBase() + "/account")
                         .build();
-        com.stripe.model.billingportal.Session session =
-                com.stripe.model.billingportal.Session.create(params);
-        return session.getUrl();
+        try {
+            return com.stripe.model.billingportal.Session.create(params).getUrl();
+        } catch (StripeException e) {
+            throw stripeFailure("open the billing portal", e);
+        }
     }
 
-    private String ensureStripeCustomer(AppUser user, Subscription sub) throws StripeException {
-        if (sub.getStripeCustomerId() != null && !sub.getStripeCustomerId().isBlank()) {
+    /**
+     * Ends billing immediately before an account is deleted. Throws when Stripe can't be reached, so the
+     * account is never deleted while the customer keeps being charged.
+     */
+    public void cancelImmediatelyForAccountDeletion(Subscription sub) {
+        if (sub == null || !hasText(sub.getStripeSubscriptionId())) {
+            return;
+        }
+        if (sub.getStatus() == SubscriptionStatus.CANCELED || sub.getStatus() == SubscriptionStatus.EXPIRED) {
+            return;
+        }
+        if (!hasText(secretKey)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCodes.BILLING_ERROR,
+                    "Your subscription could not be cancelled automatically. Cancel it from \"Manage billing\" first.");
+        }
+        try {
+            com.stripe.model.Subscription remote = com.stripe.model.Subscription.retrieve(sub.getStripeSubscriptionId());
+            if (!"canceled".equals(remote.getStatus()) && !"incomplete_expired".equals(remote.getStatus())) {
+                remote.cancel();
+            }
+            log.info("Cancelled Stripe subscription {} for account deletion", sub.getStripeSubscriptionId());
+        } catch (InvalidRequestException e) {
+            if (e.getStatusCode() != null && e.getStatusCode() == 404) {
+                return; // already gone on Stripe's side
+            }
+            throw stripeFailure("cancel your subscription", e);
+        } catch (StripeException e) {
+            throw stripeFailure("cancel your subscription", e);
+        }
+    }
+
+    private String ensureStripeCustomer(AppUser user, Subscription sub) {
+        if (hasText(sub.getStripeCustomerId())) {
             return sub.getStripeCustomerId();
         }
         CustomerCreateParams params = CustomerCreateParams.builder()
@@ -126,136 +199,310 @@ public class StripeBillingService {
                 .setName(user.getName())
                 .putMetadata("appUserId", String.valueOf(user.getId()))
                 .build();
-        Customer customer = Customer.create(params);
-        sub.setStripeCustomerId(customer.getId());
-        billingService.save(sub);
-        return customer.getId();
+        // Same key for concurrent / retried calls: Stripe returns the same customer instead of a duplicate.
+        RequestOptions options = RequestOptions.builder()
+                .setIdempotencyKey("easyapply-customer-" + user.getId())
+                .build();
+        try {
+            Customer customer = Customer.create(params, options);
+            Subscription fresh = billingService.findByUserId(user.getId());
+            Subscription target = fresh != null ? fresh : sub;
+            target.setStripeCustomerId(customer.getId());
+            billingService.save(target);
+            return customer.getId();
+        } catch (StripeException e) {
+            throw stripeFailure("create your billing account", e);
+        }
     }
 
-    @Transactional
-    public void handleWebhook(String payload, String sigHeader) throws SignatureVerificationException {
-        if (webhookSecret == null || webhookSecret.isBlank()) {
-            throw new IllegalStateException("Stripe webhook secret is not configured");
-        }
-        Event event = Webhook.constructEvent(payload, sigHeader, webhookSecret);
-        String type = event.getType();
-        EventDataObjectDeserializer deserializer = event.getDataObjectDeserializer();
-        StripeObject stripeObject = deserializer.getObject().orElse(null);
+    // ---------------------------------------------------------------- webhooks
 
-        log.info("Stripe webhook type={}", type);
+    /** Verifies and processes a webhook. Exceptions other than a bad signature make Stripe retry later. */
+    public void handleWebhook(String payload, String sigHeader) throws SignatureVerificationException {
+        if (!hasText(webhookSecret) || !hasText(secretKey)) {
+            throw ApiException.unavailable(ErrorCodes.BILLING_NOT_CONFIGURED, "Stripe webhooks are not configured.");
+        }
+        Event event = Webhook.constructEvent(payload, sigHeader, webhookSecret.trim());
+        String type = event.getType();
+        JsonNode object = dataObject(payload);
+        log.info("Stripe webhook {} ({})", type, event.getId());
 
         switch (type) {
-            case "checkout.session.completed" -> {
-                if (stripeObject instanceof Session session) {
-                    onCheckoutCompleted(session);
+            case "checkout.session.completed", "checkout.session.async_payment_succeeded" -> onCheckoutCompleted(object);
+            case "customer.subscription.created",
+                 "customer.subscription.updated",
+                 "customer.subscription.deleted",
+                 "customer.subscription.paused",
+                 "customer.subscription.resumed" ->
+                    syncSubscription(text(object, "id"), text(object, "customer"), metadataUserId(object));
+            case "invoice.paid", "invoice.payment_succeeded", "invoice.payment_failed",
+                 "invoice.payment_action_required" -> {
+                String subscriptionId = invoiceSubscriptionId(object);
+                if (subscriptionId != null) {
+                    syncSubscription(subscriptionId, text(object, "customer"), null);
                 }
             }
-            case "customer.subscription.updated", "customer.subscription.deleted" -> {
-                if (stripeObject instanceof com.stripe.model.Subscription stripeSub) {
-                    onSubscriptionChanged(stripeSub, "customer.subscription.deleted".equals(type));
-                }
-            }
-            case "invoice.payment_failed" -> log.warn("Stripe invoice payment failed: {}", event.getId());
-            default -> log.debug("Unhandled Stripe event {}", type);
+            default -> log.debug("Ignoring Stripe event {}", type);
         }
     }
 
-    private void onCheckoutCompleted(Session session) {
-        String customerId = session.getCustomer();
-        String subscriptionId = session.getSubscription();
-        String planMeta = session.getMetadata() != null ? session.getMetadata().get("plan") : null;
+    private void onCheckoutCompleted(JsonNode session) {
+        if (!"subscription".equals(text(session, "mode"))) {
+            return;
+        }
+        String subscriptionId = text(session, "subscription");
+        Long userId = parseId(text(session, "client_reference_id"));
+        if (userId == null) {
+            userId = metadataUserId(session);
+        }
+        if (subscriptionId == null) {
+            log.warn("Checkout session {} has no subscription", text(session, "id"));
+            return;
+        }
+        syncSubscription(subscriptionId, text(session, "customer"), userId);
+    }
 
-        Subscription sub = billingService.findByStripeCustomerId(customerId);
-        if (sub == null && session.getMetadata() != null && session.getMetadata().get("appUserId") != null) {
+    /** Reads the subscription from Stripe and applies its current state to the matching local row. */
+    void syncSubscription(String subscriptionId, String customerId, Long userIdHint) {
+        if (subscriptionId == null) {
+            return;
+        }
+        com.stripe.model.Subscription remote;
+        try {
+            remote = com.stripe.model.Subscription.retrieve(subscriptionId);
+        } catch (InvalidRequestException e) {
+            if (Integer.valueOf(404).equals(e.getStatusCode())) {
+                // Unknown to this Stripe account/mode (e.g. a test-mode event sent to the live endpoint): retrying won't help.
+                log.warn("Stripe subscription {} not found; event ignored", subscriptionId);
+                return;
+            }
+            throw new IllegalStateException("Could not load Stripe subscription " + subscriptionId, e);
+        } catch (StripeException e) {
+            // Let Stripe retry the webhook later.
+            throw new IllegalStateException("Could not load Stripe subscription " + subscriptionId, e);
+        }
+        Long userId = userIdHint != null ? userIdHint : parseId(remote.getMetadata() == null ? null : remote.getMetadata().get("appUserId"));
+        Subscription local = billingService.findByStripeSubscriptionId(subscriptionId);
+        if (local == null && userId != null) {
+            local = billingService.findByUserId(userId);
+        }
+        if (local == null) {
+            local = billingService.findByStripeCustomerId(customerId != null ? customerId : remote.getCustomer());
+        }
+        if (local == null) {
+            log.warn("No local account for Stripe subscription {} (customer {})", subscriptionId, remote.getCustomer());
+            return;
+        }
+        if (applyRemoteState(local, remote)) {
+            billingService.save(local);
+            log.info("Subscription {} -> plan={} status={} cancelAtPeriodEnd={}",
+                    local.getId(), local.getPlan(), local.getStatus(), local.isCancelAtPeriodEnd());
+        }
+    }
+
+    /**
+     * Maps a Stripe subscription onto the local row. Returns false when the event concerns an older
+     * subscription that must not override the current one.
+     */
+    boolean applyRemoteState(Subscription local, com.stripe.model.Subscription remote) {
+        String status = remote.getStatus() == null ? "" : remote.getStatus();
+        boolean live = switch (status) {
+            case "active", "trialing", "past_due" -> true;
+            default -> false;
+        };
+        boolean sameSubscription = remote.getId() != null && remote.getId().equals(local.getStripeSubscriptionId());
+        if (!sameSubscription && hasText(local.getStripeSubscriptionId()) && !live) {
+            // Stale event about a previous subscription (e.g. an old one being cancelled): ignore.
+            return false;
+        }
+        if (!sameSubscription && !live && !"canceled".equals(status) && !"unpaid".equals(status)) {
+            // incomplete / incomplete_expired / paused for a subscription we never activated: nothing to do.
+            return false;
+        }
+
+        local.setStripeSubscriptionId(remote.getId());
+        if (hasText(remote.getCustomer())) {
+            local.setStripeCustomerId(remote.getCustomer());
+        }
+        if (remote.getCurrentPeriodStart() != null) {
+            local.setCurrentPeriodStart(Instant.ofEpochSecond(remote.getCurrentPeriodStart()));
+        }
+        if (remote.getCurrentPeriodEnd() != null) {
+            local.setCurrentPeriodEnd(Instant.ofEpochSecond(remote.getCurrentPeriodEnd()));
+        }
+        local.setCancelAtPeriodEnd(Boolean.TRUE.equals(remote.getCancelAtPeriodEnd()) || remote.getCancelAt() != null);
+
+        switch (status) {
+            case "active", "trialing" -> {
+                local.setStatus(SubscriptionStatus.ACTIVE);
+                local.setPlan(resolvePlan(remote, local.getPlan()));
+            }
+            case "past_due" -> {
+                // Grace period while Stripe retries the payment: the product keeps working.
+                local.setStatus(SubscriptionStatus.PAST_DUE);
+                local.setPlan(resolvePlan(remote, local.getPlan()));
+            }
+            case "canceled" -> {
+                local.setStatus(SubscriptionStatus.CANCELED);
+                local.setCancelAtPeriodEnd(false);
+            }
+            case "unpaid", "paused", "incomplete_expired" -> local.setStatus(SubscriptionStatus.EXPIRED);
+            default -> {
+                // incomplete: the first payment has not gone through yet, keep the current state.
+            }
+        }
+        return true;
+    }
+
+    private PlanType resolvePlan(com.stripe.model.Subscription remote, PlanType fallback) {
+        if (remote.getItems() != null && remote.getItems().getData() != null) {
+            for (SubscriptionItem item : remote.getItems().getData()) {
+                String priceId = item.getPrice() != null ? item.getPrice().getId() : null;
+                if (priceId == null) {
+                    continue;
+                }
+                if (priceId.equals(trim(pricePro))) {
+                    return PlanType.PRO;
+                }
+                if (priceId.equals(trim(priceStarter))) {
+                    return PlanType.STARTER;
+                }
+            }
+        }
+        String fromMetadata = remote.getMetadata() != null ? remote.getMetadata().get("plan") : null;
+        if (fromMetadata != null) {
             try {
-                Long userId = Long.parseLong(session.getMetadata().get("appUserId"));
-                sub = billingService.findByUserId(userId);
-            } catch (NumberFormatException ignored) {
+                PlanType plan = PlanType.valueOf(fromMetadata);
+                if (plan != PlanType.TRIAL) {
+                    return plan;
+                }
+            } catch (IllegalArgumentException ignored) {
                 // fall through
             }
         }
-        if (sub == null) {
-            log.error("No subscription row for Stripe customer {}", customerId);
-            return;
+        if (remote.getItems() != null && remote.getItems().getData() != null && !remote.getItems().getData().isEmpty()) {
+            log.warn("Stripe subscription {} uses a price that matches neither STRIPE_PRICE_STARTER nor STRIPE_PRICE_PRO",
+                    remote.getId());
         }
-        if (planMeta != null) {
-            try {
-                sub.setPlan(PlanType.valueOf(planMeta));
-            } catch (IllegalArgumentException e) {
-                log.warn("Unknown plan metadata {}", planMeta);
-                sub.setPlan(PlanType.STARTER);
-            }
-        } else {
-            sub.setPlan(PlanType.STARTER);
-        }
-        sub.setStatus(SubscriptionStatus.ACTIVE);
-        sub.setStripeCustomerId(customerId);
-        if (subscriptionId != null) {
-            sub.setStripeSubscriptionId(subscriptionId);
-        }
-        Instant now = Instant.now();
-        sub.setCurrentPeriodStart(BillingService.monthStart(now));
-        sub.setCurrentPeriodEnd(BillingService.monthEnd(now));
-        billingService.save(sub);
-        log.info("Activated plan {} for subscription id={}", sub.getPlan(), sub.getId());
+        return fallback == null || fallback == PlanType.TRIAL ? PlanType.STARTER : fallback;
     }
 
-    private void onSubscriptionChanged(com.stripe.model.Subscription stripeSub, boolean deleted) {
-        Subscription sub = billingService.findByStripeSubscriptionId(stripeSub.getId());
-        if (sub == null) {
-            sub = billingService.findByStripeCustomerId(stripeSub.getCustomer());
+    // ---------------------------------------------------------------- public catalog
+
+    public Map<String, Object> publicConfig() {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("configured", isConfigured());
+        map.put("trialDays", BillingService.TRIAL_DAYS);
+        map.put("starterPriceUsd", PlanType.STARTER.getPriceUsd());
+        map.put("proPriceUsd", PlanType.PRO.getPriceUsd());
+        List<Map<String, Object>> plans = new ArrayList<>();
+        for (PlanType plan : PlanType.values()) {
+            Map<String, Object> p = new LinkedHashMap<>();
+            p.put("id", plan.name());
+            p.put("name", plan.getDisplayName());
+            p.put("priceUsd", plan.getPriceUsd());
+            p.put("companiesPerMonth", plan.getCompaniesPerMonth());
+            p.put("sendsPerMonth", plan.getSendsPerMonth());
+            p.put("aiPerMonth", plan.getAiPerMonth());
+            p.put("maxSearchLimit", plan.getMaxSearchLimit());
+            plans.add(p);
         }
-        if (sub == null) {
-            log.warn("No local subscription for Stripe sub {}", stripeSub.getId());
-            return;
-        }
-        sub.setStripeSubscriptionId(stripeSub.getId());
-        sub.setStripeCustomerId(stripeSub.getCustomer());
-        if (deleted || "canceled".equalsIgnoreCase(stripeSub.getStatus())) {
-            sub.setStatus(SubscriptionStatus.CANCELED);
-            sub.setPlan(PlanType.TRIAL);
-        } else if ("active".equalsIgnoreCase(stripeSub.getStatus()) || "trialing".equalsIgnoreCase(stripeSub.getStatus())) {
-            sub.setStatus(SubscriptionStatus.ACTIVE);
-            PlanType fromItems = planFromStripeItems(stripeSub);
-            if (fromItems != null) {
-                sub.setPlan(fromItems);
-            }
-            if (stripeSub.getCurrentPeriodStart() != null) {
-                sub.setCurrentPeriodStart(Instant.ofEpochSecond(stripeSub.getCurrentPeriodStart()));
-            }
-            if (stripeSub.getCurrentPeriodEnd() != null) {
-                sub.setCurrentPeriodEnd(Instant.ofEpochSecond(stripeSub.getCurrentPeriodEnd()));
-            }
-        } else if ("past_due".equalsIgnoreCase(stripeSub.getStatus()) || "unpaid".equalsIgnoreCase(stripeSub.getStatus())) {
-            sub.setStatus(SubscriptionStatus.EXPIRED);
-        }
-        billingService.save(sub);
+        map.put("plans", plans);
+        return map;
     }
 
-    private PlanType planFromStripeItems(com.stripe.model.Subscription stripeSub) {
-        if (stripeSub.getItems() == null || stripeSub.getItems().getData() == null) {
-            return null;
+    // ---------------------------------------------------------------- helpers
+
+    private void requireConfigured() {
+        if (!isConfigured()) {
+            throw ApiException.unavailable(ErrorCodes.BILLING_NOT_CONFIGURED,
+                    "Online payments are not available yet. Please try again later.");
         }
-        for (com.stripe.model.SubscriptionItem item : stripeSub.getItems().getData()) {
-            if (item.getPrice() == null) {
-                continue;
+    }
+
+    private PlanType parsePaidPlan(String planName) {
+        try {
+            PlanType plan = PlanType.valueOf(planName == null ? "" : planName.trim().toUpperCase());
+            if (plan != PlanType.TRIAL) {
+                return plan;
             }
-            String priceId = item.getPrice().getId();
-            if (priceId != null && priceId.equals(pricePro)) {
-                return PlanType.PRO;
-            }
-            if (priceId != null && priceId.equals(priceStarter)) {
-                return PlanType.STARTER;
-            }
+        } catch (IllegalArgumentException ignored) {
+            // fall through
+        }
+        throw ApiException.badRequest(ErrorCodes.VALIDATION_FAILED, "Choose the Starter or Pro plan.");
+    }
+
+    private String priceFor(PlanType plan) {
+        return trim(plan == PlanType.PRO ? pricePro : priceStarter);
+    }
+
+    private ApiException stripeFailure(String action, StripeException e) {
+        log.error("Stripe failed to {}: {} (request {})", action, e.getMessage(), e.getRequestId());
+        return ApiException.upstream(ErrorCodes.BILLING_ERROR,
+                "We couldn't " + action + " right now. Please try again in a moment.");
+    }
+
+    private JsonNode dataObject(String payload) {
+        try {
+            return objectMapper.readTree(payload).path("data").path("object");
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Unreadable Stripe payload", e);
+        }
+    }
+
+    /** Invoices name their subscription differently depending on the API version. */
+    private static String invoiceSubscriptionId(JsonNode invoice) {
+        String direct = text(invoice, "subscription");
+        if (direct != null) {
+            return direct;
+        }
+        JsonNode nested = invoice.path("parent").path("subscription_details").path("subscription");
+        if (nested.isTextual()) {
+            return nested.asText();
+        }
+        if (nested.isObject()) {
+            return text(nested, "id");
         }
         return null;
     }
 
-    public Map<String, Object> publicConfig() {
-        Map<String, Object> map = new HashMap<>();
-        map.put("configured", isConfigured());
-        map.put("starterPriceUsd", 29);
-        map.put("proPriceUsd", 79);
-        return map;
+    private static Long metadataUserId(JsonNode object) {
+        JsonNode value = object.path("metadata").path("appUserId");
+        return value.isTextual() ? parseId(value.asText()) : null;
+    }
+
+    /** Text of a field that may be an id string or an expanded object. */
+    private static String text(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        if (value.isTextual() && !value.asText().isBlank()) {
+            return value.asText();
+        }
+        if (value.isObject() && value.path("id").isTextual()) {
+            return value.path("id").asText();
+        }
+        return null;
+    }
+
+    private static Long parseId(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private String frontendBase() {
+        return frontendUrl.replaceAll("/+$", "");
+    }
+
+    private static boolean hasText(String s) {
+        return s != null && !s.isBlank();
+    }
+
+    private static String trim(String s) {
+        return s == null ? null : s.trim();
     }
 }

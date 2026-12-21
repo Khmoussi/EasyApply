@@ -10,6 +10,15 @@ public class CompanyDetailsRequest {
     private String id;
     private String linkedinUrl;
 
+    /** Optional — set when the row came from Harvest job search. */
+    private String jobId;
+    private String jobTitle;
+    private String jobUrl;
+    private String jobLocation;
+    /** Truncated LinkedIn job description for job-specific AI letters. */
+    private String jobDescription;
+    private Boolean easyApply;
+
     public CompanyDetailsRequest() {
     }
 
@@ -98,5 +107,53 @@ public class CompanyDetailsRequest {
 
     public void setLinkedinUrl(String linkedinUrl) {
         this.linkedinUrl = linkedinUrl;
+    }
+
+    public String getJobId() {
+        return jobId;
+    }
+
+    public void setJobId(String jobId) {
+        this.jobId = jobId;
+    }
+
+    public String getJobTitle() {
+        return jobTitle;
+    }
+
+    public void setJobTitle(String jobTitle) {
+        this.jobTitle = jobTitle;
+    }
+
+    public String getJobUrl() {
+        return jobUrl;
+    }
+
+    public void setJobUrl(String jobUrl) {
+        this.jobUrl = jobUrl;
+    }
+
+    public String getJobLocation() {
+        return jobLocation;
+    }
+
+    public void setJobLocation(String jobLocation) {
+        this.jobLocation = jobLocation;
+    }
+
+    public String getJobDescription() {
+        return jobDescription;
+    }
+
+    public void setJobDescription(String jobDescription) {
+        this.jobDescription = jobDescription;
+    }
+
+    public Boolean getEasyApply() {
+        return easyApply;
+    }
+
+    public void setEasyApply(Boolean easyApply) {
+        this.easyApply = easyApply;
     }
 }

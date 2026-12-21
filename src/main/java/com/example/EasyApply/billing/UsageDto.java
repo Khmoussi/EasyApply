@@ -4,16 +4,27 @@ import java.time.Instant;
 
 public class UsageDto {
     private String plan;
+    private String planName;
     private String status;
     private Instant trialEndsAt;
+    private Integer trialDaysLeft;
+    /** Usage window (calendar month, UTC). */
     private Instant periodStart;
     private Instant periodEnd;
+    /** Paid subscription period (from Stripe). */
+    private Instant subscriptionPeriodEnd;
+    private boolean cancelAtPeriodEnd;
+    private boolean paymentIssue;
+    private boolean stripeManaged;
     private int companiesUsed;
     private int companiesLimit;
     private int companiesRemaining;
     private int sendsUsed;
     private int sendsLimit;
     private int sendsRemaining;
+    private int aiUsed;
+    private int aiLimit;
+    private int aiRemaining;
     private int maxSearchLimit;
     private boolean canUseProduct;
 
@@ -23,6 +34,14 @@ public class UsageDto {
 
     public void setPlan(String plan) {
         this.plan = plan;
+    }
+
+    public String getPlanName() {
+        return planName;
+    }
+
+    public void setPlanName(String planName) {
+        this.planName = planName;
     }
 
     public String getStatus() {
@@ -41,6 +60,14 @@ public class UsageDto {
         this.trialEndsAt = trialEndsAt;
     }
 
+    public Integer getTrialDaysLeft() {
+        return trialDaysLeft;
+    }
+
+    public void setTrialDaysLeft(Integer trialDaysLeft) {
+        this.trialDaysLeft = trialDaysLeft;
+    }
+
     public Instant getPeriodStart() {
         return periodStart;
     }
@@ -55,6 +82,38 @@ public class UsageDto {
 
     public void setPeriodEnd(Instant periodEnd) {
         this.periodEnd = periodEnd;
+    }
+
+    public Instant getSubscriptionPeriodEnd() {
+        return subscriptionPeriodEnd;
+    }
+
+    public void setSubscriptionPeriodEnd(Instant subscriptionPeriodEnd) {
+        this.subscriptionPeriodEnd = subscriptionPeriodEnd;
+    }
+
+    public boolean isCancelAtPeriodEnd() {
+        return cancelAtPeriodEnd;
+    }
+
+    public void setCancelAtPeriodEnd(boolean cancelAtPeriodEnd) {
+        this.cancelAtPeriodEnd = cancelAtPeriodEnd;
+    }
+
+    public boolean isPaymentIssue() {
+        return paymentIssue;
+    }
+
+    public void setPaymentIssue(boolean paymentIssue) {
+        this.paymentIssue = paymentIssue;
+    }
+
+    public boolean isStripeManaged() {
+        return stripeManaged;
+    }
+
+    public void setStripeManaged(boolean stripeManaged) {
+        this.stripeManaged = stripeManaged;
     }
 
     public int getCompaniesUsed() {
@@ -103,6 +162,30 @@ public class UsageDto {
 
     public void setSendsRemaining(int sendsRemaining) {
         this.sendsRemaining = sendsRemaining;
+    }
+
+    public int getAiUsed() {
+        return aiUsed;
+    }
+
+    public void setAiUsed(int aiUsed) {
+        this.aiUsed = aiUsed;
+    }
+
+    public int getAiLimit() {
+        return aiLimit;
+    }
+
+    public void setAiLimit(int aiLimit) {
+        this.aiLimit = aiLimit;
+    }
+
+    public int getAiRemaining() {
+        return aiRemaining;
+    }
+
+    public void setAiRemaining(int aiRemaining) {
+        this.aiRemaining = aiRemaining;
     }
 
     public int getMaxSearchLimit() {

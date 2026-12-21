@@ -40,6 +40,9 @@ public class UsageCounter {
     @Column(name = "sends_used", nullable = false)
     private int sendsUsed;
 
+    @Column(name = "ai_used", nullable = false)
+    private int aiUsed;
+
     public Long getId() {
         return id;
     }
@@ -74,5 +77,13 @@ public class UsageCounter {
 
     public void setSendsUsed(int sendsUsed) {
         this.sendsUsed = sendsUsed;
+    }
+
+    public int getAiUsed() {
+        return aiUsed;
+    }
+
+    public void setAiUsed(int aiUsed) {
+        this.aiUsed = aiUsed;
     }
 }

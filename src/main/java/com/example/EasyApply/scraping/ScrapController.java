@@ -1,97 +1,102 @@
 package com.example.EasyApply.scraping;
 
 import com.example.EasyApply.Data.CompanyDetailsRequest;
-import com.example.EasyApply.Data.CompanyDetailsResponse;
 import com.example.EasyApply.Data.ScrapeEmailsRequest;
+import com.example.EasyApply.Services.BillingService;
 import com.example.EasyApply.Services.ContactLibraryService;
-import com.example.EasyApply.Services.UserAccountService;
+import com.example.EasyApply.auth.CurrentUser;
+import com.example.EasyApply.common.ApiException;
+import com.example.EasyApply.common.ErrorCodes;
+import com.example.EasyApply.common.RateLimiter;
 import com.example.EasyApply.domain.AppUser;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
-import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.core.user.OAuth2User;
-import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+/** Finds contact emails on company websites (send at most 25 companies per request; 10 gives smooth progress). */
 @RestController
 @RequestMapping("/scrap")
 public class ScrapController {
 
+    static final int MAX_COMPANIES_PER_REQUEST = 25;
+
     private final ScrapService scrapService;
-    private final UserAccountService userAccountService;
     private final ContactLibraryService contactLibraryService;
+    private final BillingService billingService;
+    private final RateLimiter rateLimiter;
 
     public ScrapController(
             ScrapService scrapService,
-            UserAccountService userAccountService,
-            ContactLibraryService contactLibraryService
+            ContactLibraryService contactLibraryService,
+            BillingService billingService,
+            RateLimiter rateLimiter
     ) {
         this.scrapService = scrapService;
-        this.userAccountService = userAccountService;
         this.contactLibraryService = contactLibraryService;
+        this.billingService = billingService;
+        this.rateLimiter = rateLimiter;
     }
 
-    @GetMapping("/getEmail")
-    List<String> findEmail() {
-        return scrapService.scrapeEmails("https://www.anaxi-consulting.com");
+    public record ScrapeItem(
+            String website,
+            String name,
+            String status,
+            String email,
+            List<String> emails,
+            CompanyDetailsRequest company
+    ) {
     }
 
     @PostMapping(value = "/getEmails", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<?> findEmailsPost(
-            @AuthenticationPrincipal OAuth2User oauthUser,
-            @RequestBody ScrapeEmailsRequest request
-    ) {
-        if (oauthUser == null) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Sign in with Google first.");
+    public Map<String, Object> findEmails(@CurrentUser AppUser user, @RequestBody ScrapeEmailsRequest request) {
+        List<CompanyDetailsRequest> companies = request == null ? List.of() : request.getCompanies().stream()
+                .filter(c -> c != null && c.getWebsite() != null && !c.getWebsite().isBlank())
+                .toList();
+        if (companies.isEmpty()) {
+            throw ApiException.badRequest(ErrorCodes.VALIDATION_FAILED, "Select at least one company with a website.");
         }
-        if (request == null || request.getCompanies() == null || request.getCompanies().isEmpty()) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "error", "Request body must include a non-empty companies array."
-            ));
+        if (companies.size() > MAX_COMPANIES_PER_REQUEST) {
+            throw ApiException.badRequest(ErrorCodes.VALIDATION_FAILED,
+                    "Send at most " + MAX_COMPANIES_PER_REQUEST + " companies per request.");
         }
+        billingService.requireActive(user);
+        rateLimiter.check("scrape", user.getId(), 120, Duration.ofHours(1));
 
-        ArrayList<CompanyDetailsRequest> companies = new ArrayList<>(request.getCompanies());
-        CompanyDetailsResponse result = scrapService.scrapeEmailsFromCompanies(companies);
+        List<ScrapService.CompanyResult> results = scrapService.scrape(companies, Duration.ofSeconds(60));
 
-        AppUser user = userAccountService.upsertFromOAuth(oauthUser);
-        int saved = contactLibraryService.saveScrapeResults(
-                user,
-                result.getSuccessMap(),
-                request.getKeywords(),
-                request.getLocations()
-        );
+        List<ScrapeItem> items = new ArrayList<>(results.size());
+        List<ScrapedContact> found = new ArrayList<>();
+        Map<String, CompanyDetailsRequest> successMap = new LinkedHashMap<>();
+        Map<String, String> failedMap = new LinkedHashMap<>();
+        for (ScrapService.CompanyResult result : results) {
+            CompanyDetailsRequest company = result.company();
+            ScrapService.SiteResult site = result.site();
+            items.add(new ScrapeItem(company.getWebsite(), company.getName(), site.status().name(), site.email(),
+                    site.emails(), company));
+            if (site.email() != null) {
+                found.add(new ScrapedContact(site.email(), company));
+                successMap.putIfAbsent(site.email(), company);
+            } else {
+                failedMap.put(company.getWebsite(), company.getName());
+            }
+        }
+        int saved = contactLibraryService.saveScrapeResults(user, found, request.getKeywords(), request.getLocations());
 
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("successMap", result.getSuccessMap());
-        body.put("failedMap", result.getFailedMap());
+        body.put("results", items);
+        body.put("found", found.size());
         body.put("savedToLibrary", saved);
-        return ResponseEntity.ok(body);
-    }
-
-    @GetMapping("/getEmails")
-    ResponseEntity<?> findEmailsGet() {
-        Map<String, Object> err = new LinkedHashMap<>();
-        err.put("error", "Use POST /scrap/getEmails with Content-Type: application/json.");
-        err.put("path", "/scrap/getEmails");
-        err.put("allowedMethods", List.of("POST"));
-        err.put(
-                "example",
-                "{\"keywords\":[\"saas\"],\"locations\":[\"Tunisia\"],\"companies\":[{\"website\":\"https://example.com\",\"name\":\"Example\"}]}"
-        );
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body(err);
-    }
-
-    @GetMapping("/hello22")
-    String hello() {
-        return "hello";
+        // Older clients read these two maps.
+        body.put("successMap", successMap);
+        body.put("failedMap", failedMap);
+        return body;
     }
 }

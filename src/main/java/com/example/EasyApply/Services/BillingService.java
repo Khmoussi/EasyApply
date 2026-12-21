@@ -4,19 +4,27 @@ import com.example.EasyApply.billing.PlanType;
 import com.example.EasyApply.billing.QuotaExceededException;
 import com.example.EasyApply.billing.SubscriptionStatus;
 import com.example.EasyApply.billing.UsageDto;
+import com.example.EasyApply.common.ErrorCodes;
 import com.example.EasyApply.domain.AppUser;
 import com.example.EasyApply.domain.Subscription;
 import com.example.EasyApply.domain.SubscriptionRepository;
 import com.example.EasyApply.domain.UsageCounter;
 import com.example.EasyApply.domain.UsageCounterRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 
+/**
+ * Plans, trial and monthly usage quotas. Usage windows are calendar months (UTC).
+ * All counter changes are single atomic SQL statements, so concurrent requests and the background
+ * campaign sender can never over-spend a quota.
+ */
 @Service
 public class BillingService {
 
@@ -33,24 +41,21 @@ public class BillingService {
         this.usageCounterRepository = usageCounterRepository;
     }
 
+    // ---------------------------------------------------------------- subscription
+
     @Transactional
     public Subscription ensureTrialSubscription(AppUser user) {
-        return subscriptionRepository.findByUserId(user.getId())
-                .orElseGet(() -> createTrial(user));
-    }
-
-    private Subscription createTrial(AppUser user) {
-        Instant now = Instant.now();
-        Subscription sub = new Subscription();
-        sub.setUser(user);
-        sub.setPlan(PlanType.TRIAL);
-        sub.setStatus(SubscriptionStatus.TRIALING);
-        sub.setTrialEndsAt(now.plus(TRIAL_DAYS, ChronoUnit.DAYS));
-        sub.setCurrentPeriodStart(monthStart(now));
-        sub.setCurrentPeriodEnd(monthEnd(now));
-        Subscription saved = subscriptionRepository.save(sub);
-        ensureUsageCounter(user, monthStart(now));
-        return saved;
+        return subscriptionRepository.findByUserId(user.getId()).orElseGet(() -> {
+            Instant now = Instant.now();
+            subscriptionRepository.insertTrialIfMissing(
+                    user.getId(),
+                    now.plus(TRIAL_DAYS, ChronoUnit.DAYS),
+                    monthStart(now),
+                    monthEnd(now),
+                    now
+            );
+            return subscriptionRepository.findByUserId(user.getId()).orElseThrow();
+        });
     }
 
     @Transactional
@@ -65,87 +70,44 @@ public class BillingService {
         return sub;
     }
 
-    @Transactional(readOnly = true)
     public boolean canUseProduct(Subscription sub) {
-        if (sub.getStatus() == SubscriptionStatus.ACTIVE) {
-            return true;
-        }
-        if (sub.getStatus() == SubscriptionStatus.TRIALING) {
-            return sub.getTrialEndsAt() == null || !Instant.now().isAfter(sub.getTrialEndsAt());
-        }
-        return false;
+        return switch (sub.getStatus()) {
+            case ACTIVE, PAST_DUE -> true;
+            case TRIALING -> sub.getTrialEndsAt() == null || !Instant.now().isAfter(sub.getTrialEndsAt());
+            default -> false;
+        };
     }
 
     @Transactional
-    public void requireActive(AppUser user) {
+    public Subscription requireActive(AppUser user) {
         Subscription sub = getOrRefreshSubscription(user);
         if (!canUseProduct(sub)) {
-            throw new QuotaExceededException(
-                    "TRIAL_EXPIRED",
-                    "subscription",
-                    0,
-                    0,
-                    sub.getPlan()
-            );
+            String code = sub.getPlan() == PlanType.TRIAL && sub.getStripeSubscriptionId() == null
+                    ? ErrorCodes.TRIAL_EXPIRED
+                    : ErrorCodes.SUBSCRIPTION_INACTIVE;
+            throw new QuotaExceededException(code, "subscription", 0, 0, sub.getPlan());
         }
+        return sub;
     }
 
+    // ---------------------------------------------------------------- companies (searches)
+
     /**
-     * Validates company quota and returns the effective search limit (clamped to plan + remaining).
+     * Validates the company quota and returns the effective search limit (clamped to the plan's
+     * per-search maximum and to what is left this month).
      */
     @Transactional
     public int assertCanSearch(AppUser user, int requestedLimit) {
-        requireActive(user);
-        Subscription sub = getOrRefreshSubscription(user);
-        PlanType plan = sub.getPlan();
+        PlanType plan = requireActive(user).getPlan();
         UsageCounter usage = currentUsage(user);
 
-        int maxLimit = plan.getMaxSearchLimit();
         int remaining = Math.max(0, plan.getCompaniesPerMonth() - usage.getCompaniesUsed());
         if (remaining <= 0) {
-            throw new QuotaExceededException(
-                    "QUOTA_EXCEEDED",
-                    "companies",
-                    usage.getCompaniesUsed(),
-                    plan.getCompaniesPerMonth(),
-                    plan
-            );
+            throw new QuotaExceededException(ErrorCodes.QUOTA_EXCEEDED, "companies",
+                    usage.getCompaniesUsed(), plan.getCompaniesPerMonth(), plan);
         }
-
-        int limit = requestedLimit > 0 ? requestedLimit : maxLimit;
-        limit = Math.min(limit, maxLimit);
-        limit = Math.min(limit, remaining);
-        if (limit <= 0) {
-            throw new QuotaExceededException(
-                    "QUOTA_EXCEEDED",
-                    "companies",
-                    usage.getCompaniesUsed(),
-                    plan.getCompaniesPerMonth(),
-                    plan
-            );
-        }
-        return limit;
-    }
-
-    @Transactional
-    public void assertCanSend(AppUser user, int recipientCount) {
-        requireActive(user);
-        if (recipientCount <= 0) {
-            return;
-        }
-        Subscription sub = getOrRefreshSubscription(user);
-        PlanType plan = sub.getPlan();
-        UsageCounter usage = currentUsage(user);
-        int remaining = plan.getSendsPerMonth() - usage.getSendsUsed();
-        if (recipientCount > remaining) {
-            throw new QuotaExceededException(
-                    "QUOTA_EXCEEDED",
-                    "sends",
-                    usage.getSendsUsed(),
-                    plan.getSendsPerMonth(),
-                    plan
-            );
-        }
+        int limit = requestedLimit > 0 ? requestedLimit : plan.getMaxSearchLimit();
+        return Math.min(Math.min(limit, plan.getMaxSearchLimit()), remaining);
     }
 
     @Transactional
@@ -153,20 +115,72 @@ public class BillingService {
         if (n <= 0) {
             return;
         }
-        UsageCounter usage = currentUsage(user);
-        usage.setCompaniesUsed(usage.getCompaniesUsed() + n);
-        usageCounterRepository.save(usage);
+        Instant period = ensureCurrentPeriod(user);
+        usageCounterRepository.addCompanies(user.getId(), period, n);
     }
 
+    // ---------------------------------------------------------------- sends
+
+    /** Up-front check before a campaign is queued (the sender still reserves per email). */
     @Transactional
-    public void recordSends(AppUser user, int n) {
-        if (n <= 0) {
+    public void assertCanSend(AppUser user, int recipientCount) {
+        PlanType plan = requireActive(user).getPlan();
+        if (recipientCount <= 0) {
             return;
         }
         UsageCounter usage = currentUsage(user);
-        usage.setSendsUsed(usage.getSendsUsed() + n);
-        usageCounterRepository.save(usage);
+        int remaining = plan.getSendsPerMonth() - usage.getSendsUsed();
+        if (recipientCount > remaining) {
+            throw new QuotaExceededException(ErrorCodes.QUOTA_EXCEEDED, "sends",
+                    usage.getSendsUsed(), plan.getSendsPerMonth(), plan, recipientCount);
+        }
     }
+
+    /**
+     * Atomically reserves one send. Returns the usage period it was charged to (needed to refund),
+     * or {@code null} when the user is out of sends or can no longer use the product.
+     * Runs in its own transaction so the background sender commits each reservation immediately.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public Instant reserveSend(AppUser user) {
+        Subscription sub = getOrRefreshSubscription(user);
+        if (!canUseProduct(sub)) {
+            return null;
+        }
+        Instant period = ensureCurrentPeriod(user);
+        int updated = usageCounterRepository.reserveSend(user.getId(), period, sub.getPlan().getSendsPerMonth());
+        return updated == 1 ? period : null;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void refundSend(AppUser user, Instant period) {
+        if (period != null) {
+            usageCounterRepository.refundSend(user.getId(), period);
+        }
+    }
+
+    // ---------------------------------------------------------------- AI
+
+    /** Reserves one AI generation or throws a 402 quota error. Returns the period to refund on failure. */
+    @Transactional
+    public Instant consumeAi(AppUser user) {
+        PlanType plan = requireActive(user).getPlan();
+        Instant period = ensureCurrentPeriod(user);
+        if (usageCounterRepository.reserveAi(user.getId(), period, plan.getAiPerMonth()) == 1) {
+            return period;
+        }
+        UsageCounter usage = currentUsage(user);
+        throw new QuotaExceededException(ErrorCodes.QUOTA_EXCEEDED, "ai", usage.getAiUsed(), plan.getAiPerMonth(), plan);
+    }
+
+    @Transactional
+    public void refundAi(AppUser user, Instant period) {
+        if (period != null) {
+            usageCounterRepository.refundAi(user.getId(), period);
+        }
+    }
+
+    // ---------------------------------------------------------------- usage summary
 
     @Transactional
     public UsageDto getUsage(AppUser user) {
@@ -176,20 +190,36 @@ public class BillingService {
 
         UsageDto dto = new UsageDto();
         dto.setPlan(plan.name());
+        dto.setPlanName(plan.getDisplayName());
         dto.setStatus(sub.getStatus().name());
         dto.setTrialEndsAt(sub.getTrialEndsAt());
+        if (sub.getStatus() == SubscriptionStatus.TRIALING && sub.getTrialEndsAt() != null) {
+            long hoursLeft = Duration.between(Instant.now(), sub.getTrialEndsAt()).toHours();
+            dto.setTrialDaysLeft((int) Math.max(0, (hoursLeft + 23) / 24));
+        }
         dto.setPeriodStart(usage.getPeriodStart());
         dto.setPeriodEnd(monthEnd(usage.getPeriodStart()));
+        boolean stripeManaged = sub.getStripeSubscriptionId() != null && !sub.getStripeSubscriptionId().isBlank();
+        dto.setStripeManaged(stripeManaged);
+        dto.setSubscriptionPeriodEnd(stripeManaged ? sub.getCurrentPeriodEnd() : null);
+        dto.setCancelAtPeriodEnd(sub.isCancelAtPeriodEnd());
+        dto.setPaymentIssue(sub.getStatus() == SubscriptionStatus.PAST_DUE);
+
         dto.setCompaniesUsed(usage.getCompaniesUsed());
         dto.setCompaniesLimit(plan.getCompaniesPerMonth());
         dto.setCompaniesRemaining(Math.max(0, plan.getCompaniesPerMonth() - usage.getCompaniesUsed()));
         dto.setSendsUsed(usage.getSendsUsed());
         dto.setSendsLimit(plan.getSendsPerMonth());
         dto.setSendsRemaining(Math.max(0, plan.getSendsPerMonth() - usage.getSendsUsed()));
+        dto.setAiUsed(usage.getAiUsed());
+        dto.setAiLimit(plan.getAiPerMonth());
+        dto.setAiRemaining(Math.max(0, plan.getAiPerMonth() - usage.getAiUsed()));
         dto.setMaxSearchLimit(plan.getMaxSearchLimit());
         dto.setCanUseProduct(canUseProduct(sub));
         return dto;
     }
+
+    // ---------------------------------------------------------------- persistence helpers
 
     @Transactional
     public Subscription save(Subscription subscription) {
@@ -198,12 +228,12 @@ public class BillingService {
 
     @Transactional(readOnly = true)
     public Subscription findByStripeCustomerId(String customerId) {
-        return subscriptionRepository.findByStripeCustomerId(customerId).orElse(null);
+        return customerId == null ? null : subscriptionRepository.findByStripeCustomerId(customerId).orElse(null);
     }
 
     @Transactional(readOnly = true)
     public Subscription findByStripeSubscriptionId(String subscriptionId) {
-        return subscriptionRepository.findByStripeSubscriptionId(subscriptionId).orElse(null);
+        return subscriptionId == null ? null : subscriptionRepository.findByStripeSubscriptionId(subscriptionId).orElse(null);
     }
 
     @Transactional(readOnly = true)
@@ -211,29 +241,23 @@ public class BillingService {
         return subscriptionRepository.findByUserId(userId).orElse(null);
     }
 
-    private UsageCounter currentUsage(AppUser user) {
+    private Instant ensureCurrentPeriod(AppUser user) {
         Instant start = monthStart(Instant.now());
-        return ensureUsageCounter(user, start);
+        usageCounterRepository.insertIfMissing(user.getId(), start);
+        return start;
     }
 
-    private UsageCounter ensureUsageCounter(AppUser user, Instant periodStart) {
-        return usageCounterRepository.findByUserIdAndPeriodStart(user.getId(), periodStart)
-                .orElseGet(() -> {
-                    UsageCounter created = new UsageCounter();
-                    created.setUser(user);
-                    created.setPeriodStart(periodStart);
-                    created.setCompaniesUsed(0);
-                    created.setSendsUsed(0);
-                    return usageCounterRepository.save(created);
-                });
+    private UsageCounter currentUsage(AppUser user) {
+        Instant start = ensureCurrentPeriod(user);
+        return usageCounterRepository.findByUserIdAndPeriodStart(user.getId(), start).orElseThrow();
     }
 
-    static Instant monthStart(Instant instant) {
+    public static Instant monthStart(Instant instant) {
         ZonedDateTime zdt = instant.atZone(ZoneOffset.UTC);
         return zdt.withDayOfMonth(1).toLocalDate().atStartOfDay(ZoneOffset.UTC).toInstant();
     }
 
-    static Instant monthEnd(Instant instant) {
+    public static Instant monthEnd(Instant instant) {
         ZonedDateTime zdt = instant.atZone(ZoneOffset.UTC);
         return zdt.withDayOfMonth(1).plusMonths(1).toLocalDate().atStartOfDay(ZoneOffset.UTC).toInstant();
     }

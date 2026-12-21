@@ -57,6 +57,9 @@ public class Subscription {
     @Column(name = "stripe_subscription_id", length = 128)
     private String stripeSubscriptionId;
 
+    @Column(name = "cancel_at_period_end", nullable = false)
+    private boolean cancelAtPeriodEnd;
+
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
@@ -132,6 +135,14 @@ public class Subscription {
 
     public void setStripeSubscriptionId(String stripeSubscriptionId) {
         this.stripeSubscriptionId = stripeSubscriptionId;
+    }
+
+    public boolean isCancelAtPeriodEnd() {
+        return cancelAtPeriodEnd;
+    }
+
+    public void setCancelAtPeriodEnd(boolean cancelAtPeriodEnd) {
+        this.cancelAtPeriodEnd = cancelAtPeriodEnd;
     }
 
     public Instant getUpdatedAt() {
