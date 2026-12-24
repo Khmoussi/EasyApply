@@ -40,6 +40,19 @@ public class AppUser {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
+    // Read-only here: written by the single-statement updates in AppUserRepository, so refreshing the Google
+    // profile of a stale entity can never lift a suspension.
+
+    @Column(name = "suspended_at", insertable = false, updatable = false)
+    private Instant suspendedAt;
+
+    @Column(name = "suspended_reason", length = 500, insertable = false, updatable = false)
+    private String suspendedReason;
+
+    /** Last time the user opened the app (at most one update per hour). */
+    @Column(name = "last_seen_at", insertable = false, updatable = false)
+    private Instant lastSeenAt;
+
     @PrePersist
     void onCreate() {
         if (createdAt == null) {
@@ -85,5 +98,21 @@ public class AppUser {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public boolean isSuspended() {
+        return suspendedAt != null;
+    }
+
+    public Instant getSuspendedAt() {
+        return suspendedAt;
+    }
+
+    public String getSuspendedReason() {
+        return suspendedReason;
+    }
+
+    public Instant getLastSeenAt() {
+        return lastSeenAt;
     }
 }

@@ -45,7 +45,7 @@ public class AccountController {
     }
 
     @PostMapping("/delete")
-    public ResponseEntity<Void> delete(@CurrentUser AppUser user, @RequestBody DeleteAccountRequest body,
+    public ResponseEntity<Void> delete(@CurrentUser(allowSuspended = true) AppUser user, @RequestBody DeleteAccountRequest body,
                                        HttpServletRequest request, HttpServletResponse response) {
         rateLimiter.check("account-delete", user.getId(), 5, Duration.ofHours(1));
         String confirm = body == null || body.confirmEmail() == null ? "" : body.confirmEmail().trim();
@@ -59,7 +59,7 @@ public class AccountController {
     }
 
     @GetMapping("/export")
-    public ResponseEntity<byte[]> export(@CurrentUser AppUser user) throws JsonProcessingException {
+    public ResponseEntity<byte[]> export(@CurrentUser(allowSuspended = true) AppUser user) throws JsonProcessingException {
         rateLimiter.check("account-export", user.getId(), 10, Duration.ofHours(1));
         byte[] json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(accountService.exportData(user));
         String filename = "easyapply-data-" + LocalDate.now(ZoneOffset.UTC) + ".json";

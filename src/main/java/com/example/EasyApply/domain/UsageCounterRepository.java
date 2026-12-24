@@ -58,6 +58,13 @@ public interface UsageCounterRepository extends JpaRepository<UsageCounter, Long
             """, nativeQuery = true)
     int refundAi(@Param("userId") Long userId, @Param("periodStart") Instant periodStart);
 
+    @Modifying(clearAutomatically = true)
+    @Query(value = """
+            update usage_counters set companies_used = 0, sends_used = 0, ai_used = 0
+            where user_id = :userId and period_start = :periodStart
+            """, nativeQuery = true)
+    int reset(@Param("userId") Long userId, @Param("periodStart") Instant periodStart);
+
     @Modifying
     @Query("delete from UsageCounter u where u.user.id = :userId")
     int deleteByUserId(@Param("userId") Long userId);

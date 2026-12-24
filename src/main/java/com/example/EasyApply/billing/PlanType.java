@@ -27,6 +27,11 @@ public enum PlanType {
         this.aiPerMonth = aiPerMonth;
     }
 
+    /** Plans are declared from the smallest to the largest. */
+    public boolean isBetterThan(PlanType other) {
+        return compareTo(other) > 0;
+    }
+
     public String getDisplayName() {
         return displayName;
     }

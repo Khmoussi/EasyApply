@@ -1,6 +1,7 @@
 package com.example.EasyApply.Controllers;
 
 import com.example.EasyApply.Services.UserAccountService;
+import com.example.EasyApply.admin.AdminAccess;
 import com.example.EasyApply.auth.GmailCredentialService;
 import com.example.EasyApply.domain.AppUser;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -18,10 +19,13 @@ public class AuthController {
 
     private final UserAccountService userAccountService;
     private final GmailCredentialService gmailCredentialService;
+    private final AdminAccess adminAccess;
 
-    public AuthController(UserAccountService userAccountService, GmailCredentialService gmailCredentialService) {
+    public AuthController(UserAccountService userAccountService, GmailCredentialService gmailCredentialService,
+                          AdminAccess adminAccess) {
         this.userAccountService = userAccountService;
         this.gmailCredentialService = gmailCredentialService;
+        this.adminAccess = adminAccess;
     }
 
     /** Public: tells the app whether the browser is signed in, and whether Gmail sending is connected. */
@@ -31,6 +35,7 @@ public class AuthController {
             return Map.of("authenticated", false);
         }
         AppUser user = userAccountService.resolve(principal);
+        userAccountService.recordVisit(user);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("authenticated", true);
         body.put("id", user.getId());
@@ -39,6 +44,12 @@ public class AuthController {
         body.put("picture", user.getPicture());
         body.put("createdAt", user.getCreatedAt());
         body.put("gmailConnected", gmailCredentialService.isConnected(user));
+        if (user.isSuspended()) {
+            body.put("suspended", true);
+        }
+        if (adminAccess.isAdmin(user)) {
+            body.put("admin", true); // shows the admin area; every admin request is checked again on the server
+        }
         return body;
     }
 }

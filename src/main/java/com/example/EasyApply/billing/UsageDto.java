@@ -16,6 +16,9 @@ public class UsageDto {
     private boolean cancelAtPeriodEnd;
     private boolean paymentIssue;
     private boolean stripeManaged;
+    /** The plan was given for free by an admin; {@code complimentaryUntil} is null when it has no end date. */
+    private boolean complimentary;
+    private Instant complimentaryUntil;
     private int companiesUsed;
     private int companiesLimit;
     private int companiesRemaining;
@@ -114,6 +117,22 @@ public class UsageDto {
 
     public void setStripeManaged(boolean stripeManaged) {
         this.stripeManaged = stripeManaged;
+    }
+
+    public boolean isComplimentary() {
+        return complimentary;
+    }
+
+    public void setComplimentary(boolean complimentary) {
+        this.complimentary = complimentary;
+    }
+
+    public Instant getComplimentaryUntil() {
+        return complimentaryUntil;
+    }
+
+    public void setComplimentaryUntil(Instant complimentaryUntil) {
+        this.complimentaryUntil = complimentaryUntil;
     }
 
     public int getCompaniesUsed() {

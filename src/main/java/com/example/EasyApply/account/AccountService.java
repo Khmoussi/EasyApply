@@ -3,6 +3,7 @@ package com.example.EasyApply.account;
 import com.example.EasyApply.Services.BillingService;
 import com.example.EasyApply.Services.ContactLibraryService;
 import com.example.EasyApply.Services.StripeBillingService;
+import com.example.EasyApply.admin.AdminActivityLog;
 import com.example.EasyApply.auth.GmailCredentialService;
 import com.example.EasyApply.auth.JpaOAuth2AuthorizedClientService;
 import com.example.EasyApply.auth.OAuthCredentialRepository;
@@ -53,6 +54,7 @@ public class AccountService {
     private final SubscriptionRepository subscriptions;
     private final OAuthCredentialRepository credentials;
     private final JpaOAuth2AuthorizedClientService authorizedClients;
+    private final AdminActivityLog adminActivity;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
     private final RestClient http = OutboundHttp.restClient(Duration.ofSeconds(5), Duration.ofSeconds(10));
@@ -71,6 +73,7 @@ public class AccountService {
             SubscriptionRepository subscriptions,
             OAuthCredentialRepository credentials,
             JpaOAuth2AuthorizedClientService authorizedClients,
+            AdminActivityLog adminActivity,
             JdbcTemplate jdbc,
             PlatformTransactionManager transactionManager,
             @Value("${easyapply.google.revoke-url:https://oauth2.googleapis.com/revoke}") String googleRevokeUrl
@@ -88,6 +91,7 @@ public class AccountService {
         this.subscriptions = subscriptions;
         this.credentials = credentials;
         this.authorizedClients = authorizedClients;
+        this.adminActivity = adminActivity;
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(transactionManager);
     }
@@ -114,6 +118,7 @@ public class AccountService {
             usageCounters.deleteByUserId(userId);
             subscriptions.deleteByUserId(userId);
             credentials.deleteByPrincipal(googleSub);
+            adminActivity.forgetUser(userId);
             jdbc.update("delete from spring_session where principal_name = ?", googleSub);
             jdbc.update("delete from app_users where id = ?", userId);
         });
@@ -135,6 +140,11 @@ public class AccountService {
         account.put("name", user.getName());
         account.put("picture", user.getPicture());
         account.put("createdAt", user.getCreatedAt());
+        account.put("lastSeenAt", user.getLastSeenAt());
+        if (user.isSuspended()) {
+            account.put("suspendedAt", user.getSuspendedAt());
+            account.put("suspendedReason", user.getSuspendedReason());
+        }
         out.put("account", account);
 
         Subscription sub = billingService.findByUserId(user.getId());
@@ -147,12 +157,29 @@ public class AccountService {
             subscription.put("currentPeriodEnd", sub.getCurrentPeriodEnd());
             subscription.put("cancelAtPeriodEnd", sub.isCancelAtPeriodEnd());
             subscription.put("billingAccount", sub.getStripeCustomerId() != null);
+            if (sub.getGrantedPlan() != null) {
+                Map<String, Object> complimentary = new LinkedHashMap<>();
+                complimentary.put("plan", sub.getGrantedPlan());
+                complimentary.put("since", sub.getGrantedAt());
+                complimentary.put("until", sub.getGrantedUntil());
+                complimentary.put("note", sub.getGrantNote());
+                subscription.put("complimentaryPlan", complimentary);
+            }
             out.put("subscription", subscription);
         }
         out.put("usageThisMonth", billingService.getUsage(user));
         out.put("savedCv", profileService.cvMeta(user).map(ProfileService::toJson).orElse(null));
         out.put("contacts", contactLibrary.allMine(user));
         out.put("campaigns", campaignService.exportAll(user));
+        // What our team changed on this account. Who did it stays out: that is the admin's personal data.
+        out.put("changesByOurTeam", adminActivity.page(user.getId(), 0, 1000).items().stream().map(entry -> {
+            Map<String, Object> change = new LinkedHashMap<>();
+            change.put("at", entry.at());
+            change.put("action", entry.action());
+            change.put("details", entry.details());
+            change.put("note", entry.note());
+            return change;
+        }).toList());
         return out;
     }
 

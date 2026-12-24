@@ -21,9 +21,11 @@ import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 
 /**
- * Plans, trial and monthly usage quotas. Usage windows are calendar months (UTC).
+ * Plans, trial, complimentary plans and monthly usage quotas. Usage windows are calendar months (UTC).
  * All counter changes are single atomic SQL statements, so concurrent requests and the background
  * campaign sender can never over-spend a quota.
+ *
+ * <p>The admin user list computes the same plan rules in SQL ({@code admin/AccountSql}); keep both in step.
  */
 @Service
 public class BillingService {
@@ -70,7 +72,30 @@ public class BillingService {
         return sub;
     }
 
+    /** True with a running trial, a paid plan or a complimentary one. */
     public boolean canUseProduct(Subscription sub) {
+        return hasOwnAccess(sub) || sub.isGrantRunning();
+    }
+
+    /**
+     * The plan whose limits apply right now: the better of the user's own (trial or paid) and the complimentary
+     * one an admin gave them.
+     */
+    public PlanType effectivePlan(Subscription sub) {
+        return isGrantInUse(sub) ? sub.getGrantedPlan() : sub.getPlan();
+    }
+
+    /** True when nobody pays for the plan the user currently has. */
+    public boolean isComplimentary(Subscription sub) {
+        return isGrantInUse(sub) || sub.isSetByHand();
+    }
+
+    /** A complimentary plan changes something only while it beats what the user has on their own. */
+    private static boolean isGrantInUse(Subscription sub) {
+        return sub.isGrantRunning() && (!hasOwnAccess(sub) || sub.getGrantedPlan().isBetterThan(sub.getPlan()));
+    }
+
+    private static boolean hasOwnAccess(Subscription sub) {
         return switch (sub.getStatus()) {
             case ACTIVE, PAST_DUE -> true;
             case TRIALING -> sub.getTrialEndsAt() == null || !Instant.now().isAfter(sub.getTrialEndsAt());
@@ -98,7 +123,7 @@ public class BillingService {
      */
     @Transactional
     public int assertCanSearch(AppUser user, int requestedLimit) {
-        PlanType plan = requireActive(user).getPlan();
+        PlanType plan = effectivePlan(requireActive(user));
         UsageCounter usage = currentUsage(user);
 
         int remaining = Math.max(0, plan.getCompaniesPerMonth() - usage.getCompaniesUsed());
@@ -124,7 +149,7 @@ public class BillingService {
     /** Up-front check before a campaign is queued (the sender still reserves per email). */
     @Transactional
     public void assertCanSend(AppUser user, int recipientCount) {
-        PlanType plan = requireActive(user).getPlan();
+        PlanType plan = effectivePlan(requireActive(user));
         if (recipientCount <= 0) {
             return;
         }
@@ -148,7 +173,7 @@ public class BillingService {
             return null;
         }
         Instant period = ensureCurrentPeriod(user);
-        int updated = usageCounterRepository.reserveSend(user.getId(), period, sub.getPlan().getSendsPerMonth());
+        int updated = usageCounterRepository.reserveSend(user.getId(), period, effectivePlan(sub).getSendsPerMonth());
         return updated == 1 ? period : null;
     }
 
@@ -164,7 +189,7 @@ public class BillingService {
     /** Reserves one AI generation or throws a 402 quota error. Returns the period to refund on failure. */
     @Transactional
     public Instant consumeAi(AppUser user) {
-        PlanType plan = requireActive(user).getPlan();
+        PlanType plan = effectivePlan(requireActive(user));
         Instant period = ensureCurrentPeriod(user);
         if (usageCounterRepository.reserveAi(user.getId(), period, plan.getAiPerMonth()) == 1) {
             return period;
@@ -185,23 +210,25 @@ public class BillingService {
     @Transactional
     public UsageDto getUsage(AppUser user) {
         Subscription sub = getOrRefreshSubscription(user);
-        PlanType plan = sub.getPlan();
+        PlanType plan = effectivePlan(sub);
+        boolean complimentary = isComplimentary(sub);
         UsageCounter usage = currentUsage(user);
 
         UsageDto dto = new UsageDto();
         dto.setPlan(plan.name());
         dto.setPlanName(plan.getDisplayName());
-        dto.setStatus(sub.getStatus().name());
+        dto.setStatus((complimentary ? SubscriptionStatus.ACTIVE : sub.getStatus()).name());
+        dto.setComplimentary(complimentary);
+        dto.setComplimentaryUntil(isGrantInUse(sub) ? sub.getGrantedUntil() : null);
         dto.setTrialEndsAt(sub.getTrialEndsAt());
-        if (sub.getStatus() == SubscriptionStatus.TRIALING && sub.getTrialEndsAt() != null) {
+        if (!complimentary && sub.getStatus() == SubscriptionStatus.TRIALING && sub.getTrialEndsAt() != null) {
             long hoursLeft = Duration.between(Instant.now(), sub.getTrialEndsAt()).toHours();
             dto.setTrialDaysLeft((int) Math.max(0, (hoursLeft + 23) / 24));
         }
         dto.setPeriodStart(usage.getPeriodStart());
         dto.setPeriodEnd(monthEnd(usage.getPeriodStart()));
-        boolean stripeManaged = sub.getStripeSubscriptionId() != null && !sub.getStripeSubscriptionId().isBlank();
-        dto.setStripeManaged(stripeManaged);
-        dto.setSubscriptionPeriodEnd(stripeManaged ? sub.getCurrentPeriodEnd() : null);
+        dto.setStripeManaged(sub.isStripeManaged());
+        dto.setSubscriptionPeriodEnd(sub.isStripeManaged() ? sub.getCurrentPeriodEnd() : null);
         dto.setCancelAtPeriodEnd(sub.isCancelAtPeriodEnd());
         dto.setPaymentIssue(sub.getStatus() == SubscriptionStatus.PAST_DUE);
 

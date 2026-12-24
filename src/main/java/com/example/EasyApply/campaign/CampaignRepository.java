@@ -30,6 +30,7 @@ public interface CampaignRepository extends JpaRepository<Campaign, Long> {
             select c.id from campaigns c
             where c.status = 'QUEUED'
               and not exists (select 1 from campaigns s where s.user_id = c.user_id and s.status = 'SENDING')
+              and not exists (select 1 from app_users u where u.id = c.user_id and u.suspended_at is not null)
             order by c.created_at
             limit :limit
             """, nativeQuery = true)
@@ -130,6 +131,35 @@ public interface CampaignRepository extends JpaRepository<Campaign, Long> {
                 com.example.EasyApply.campaign.CampaignStatus.PAUSED)
             """)
     int cancelAllActiveForUser(@Param("userId") Long userId, @Param("now") Instant now);
+
+    /**
+     * Stops sending for a suspended account: a running sender stops at its next heartbeat and nothing resumes by
+     * itself. Campaigns the user paused keep their own reason.
+     */
+    @Transactional
+    @Modifying(clearAutomatically = true)
+    @Query("""
+            update Campaign c set c.status = com.example.EasyApply.campaign.CampaignStatus.PAUSED,
+                c.pauseReason = 'ACCOUNT_SUSPENDED', c.resumeAt = null, c.updatedAt = :now
+            where c.userId = :userId and (
+                c.status in (com.example.EasyApply.campaign.CampaignStatus.QUEUED,
+                             com.example.EasyApply.campaign.CampaignStatus.SENDING)
+                or (c.status = com.example.EasyApply.campaign.CampaignStatus.PAUSED and c.resumeAt is not null))
+            """)
+    int pauseAllForSuspendedUser(@Param("userId") Long userId, @Param("now") Instant now);
+
+    /** Stops one campaign for good (admin). Returns 0 when it had already finished. */
+    @Transactional
+    @Modifying(clearAutomatically = true)
+    @Query("""
+            update Campaign c set c.status = com.example.EasyApply.campaign.CampaignStatus.CANCELED,
+                c.pauseReason = null, c.resumeAt = null, c.finishedAt = :now, c.updatedAt = :now
+            where c.id = :id and c.status in (
+                com.example.EasyApply.campaign.CampaignStatus.QUEUED,
+                com.example.EasyApply.campaign.CampaignStatus.SENDING,
+                com.example.EasyApply.campaign.CampaignStatus.PAUSED)
+            """)
+    int cancelActive(@Param("id") Long id, @Param("now") Instant now);
 
     @Transactional
     @Modifying(clearAutomatically = true)

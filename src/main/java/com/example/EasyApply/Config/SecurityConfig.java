@@ -1,5 +1,6 @@
 package com.example.EasyApply.Config;
 
+import com.example.EasyApply.admin.AdminAccess;
 import com.example.EasyApply.auth.GoogleAuthorizationRequestResolver;
 import com.example.EasyApply.auth.OAuthLoginFailureHandler;
 import com.example.EasyApply.auth.OAuthLoginSuccessHandler;
@@ -11,6 +12,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
@@ -36,6 +38,7 @@ import java.util.List;
  * <ul>
  *   <li>Sign-in: Google OAuth (offline access, so campaigns can send in the background).</li>
  *   <li>Sessions: Spring Session JDBC cookie ({@code SESSION}); the API answers JSON 401 instead of redirecting.</li>
+ *   <li>Admin area: only accounts listed in {@code easyapply.admin.emails}, checked on every request.</li>
  *   <li>CSRF: state-changing requests must carry {@code X-Requested-With: XMLHttpRequest} (which a cross-site form
  *       or a non-allowed origin cannot send) and, when present, an allowed {@code Origin}.</li>
  * </ul>
@@ -63,7 +66,8 @@ public class SecurityConfig {
             ClientRegistrationRepository clientRegistrationRepository,
             CorsConfigurationSource corsConfigurationSource,
             OAuthLoginSuccessHandler successHandler,
-            OAuthLoginFailureHandler failureHandler
+            OAuthLoginFailureHandler failureHandler,
+            AdminAccess adminAccess
     ) throws Exception {
         http
                 // Replaced by RequireAjaxHeaderFilter: works with a cross-site SPA without a token round-trip.
@@ -72,6 +76,8 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers(PUBLIC_ENDPOINTS).permitAll()
+                        .requestMatchers("/easyapply/admin/**").access((authentication, context) ->
+                                new AuthorizationDecision(adminAccess.isAdmin(authentication.get())))
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(ex -> ex
@@ -79,7 +85,7 @@ public class SecurityConfig {
                                 JsonErrorWriter.write(response, HttpStatus.UNAUTHORIZED, ErrorCodes.UNAUTHENTICATED,
                                         "Sign in with Google to continue."))
                         .accessDeniedHandler((request, response, accessDeniedException) ->
-                                JsonErrorWriter.write(response, HttpStatus.FORBIDDEN, ErrorCodes.UNAUTHENTICATED,
+                                JsonErrorWriter.write(response, HttpStatus.FORBIDDEN, ErrorCodes.FORBIDDEN,
                                         "You don't have access to this resource."))
                 )
                 .oauth2Login(oauth2 -> oauth2

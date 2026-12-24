@@ -99,6 +99,9 @@ easyapply:
     # Comma-separated origins (patterns allowed, e.g. https://*.example.com). The frontend URL is always allowed.
     # In production, drop the localhost entries.
     allowed-origins: ${EASYAPPLY_CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*,https://easyapply-26c8d.web.app,https://easyapply-26c8d.firebaseapp.com}
+  admin:
+    # Google addresses that may open the admin area (/admin in the app), comma-separated. Empty: nobody.
+    emails: ${EASYAPPLY_ADMIN_EMAILS:}
   security:
     # 32-byte key (base64) or a long passphrase used to encrypt stored Google tokens.
     # Changing it later just asks users to reconnect Gmail.

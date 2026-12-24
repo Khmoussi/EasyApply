@@ -238,6 +238,15 @@ public class CampaignService {
         return CampaignSummary.of(owned(user, id));
     }
 
+    /** Stops anyone's campaign for good (admin); unsent recipients are skipped. False when it had already finished. */
+    public boolean stop(Long id) {
+        if (campaigns.cancelActive(id, Instant.now()) == 0) {
+            return false;
+        }
+        recipients.skipPending(id);
+        return true;
+    }
+
     /** Sends the failed emails of a finished campaign again. */
     public CampaignSummary retryFailed(AppUser user, Long id) {
         Campaign campaign = owned(user, id);

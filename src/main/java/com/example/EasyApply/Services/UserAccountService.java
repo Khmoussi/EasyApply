@@ -12,6 +12,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
 
@@ -19,6 +21,7 @@ import java.util.Objects;
 public class UserAccountService {
 
     private static final Logger log = LoggerFactory.getLogger(UserAccountService.class);
+    private static final Duration VISIT_PRECISION = Duration.ofHours(1);
 
     private final AppUserRepository appUserRepository;
     private final BillingService billingService;
@@ -41,6 +44,15 @@ public class UserAccountService {
         }
         return appUserRepository.findByGoogleSub(principal.getName())
                 .orElseGet(() -> syncFromOAuth(principal));
+    }
+
+    /** Remembers when the user last opened the app. Precise to the hour, to keep it to one write per visit. */
+    public void recordVisit(AppUser user) {
+        Instant now = Instant.now();
+        Instant notSince = now.minus(VISIT_PRECISION);
+        if (user.getLastSeenAt() == null || user.getLastSeenAt().isBefore(notSince)) {
+            appUserRepository.touchLastSeen(user.getId(), now, notSince);
+        }
     }
 
     /**

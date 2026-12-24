@@ -357,7 +357,7 @@ class ApiIntegrationTest {
 
     // ------------------------------------------------------------------ helpers
 
-    private static RequestPostProcessor user(String sub, String email) {
+    static RequestPostProcessor user(String sub, String email) {
         return oauth2Login().attributes(attributes -> {
             attributes.put("sub", sub);
             attributes.put("email", email);
@@ -366,7 +366,7 @@ class ApiIntegrationTest {
         });
     }
 
-    private static MockHttpServletRequestBuilder ajax(MockHttpServletRequestBuilder request) {
+    static MockHttpServletRequestBuilder ajax(MockHttpServletRequestBuilder request) {
         return request.header("X-Requested-With", "XMLHttpRequest");
     }
 

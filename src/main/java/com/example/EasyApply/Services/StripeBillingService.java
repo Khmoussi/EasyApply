@@ -19,6 +19,7 @@ import com.stripe.model.checkout.Session;
 import com.stripe.net.RequestOptions;
 import com.stripe.net.Webhook;
 import com.stripe.param.CustomerCreateParams;
+import com.stripe.param.SubscriptionUpdateParams;
 import com.stripe.param.checkout.SessionCreateParams;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
@@ -176,7 +177,7 @@ public class StripeBillingService {
         }
         try {
             com.stripe.model.Subscription remote = com.stripe.model.Subscription.retrieve(sub.getStripeSubscriptionId());
-            if (!"canceled".equals(remote.getStatus()) && !"incomplete_expired".equals(remote.getStatus())) {
+            if (!isOver(remote)) {
                 remote.cancel();
             }
             log.info("Cancelled Stripe subscription {} for account deletion", sub.getStripeSubscriptionId());
@@ -188,6 +189,85 @@ public class StripeBillingService {
         } catch (StripeException e) {
             throw stripeFailure("cancel your subscription", e);
         }
+    }
+
+    // ---------------------------------------------------------------- admin
+
+    /**
+     * Ends a paid subscription: right away, or once the period already paid for is over. The local row follows
+     * Stripe's answer, without waiting for the webhook. Messages are written for an admin.
+     */
+    public Subscription cancelSubscription(Subscription local, boolean immediately) {
+        requireSecretKey();
+        try {
+            com.stripe.model.Subscription remote = com.stripe.model.Subscription.retrieve(local.getStripeSubscriptionId());
+            if (!isOver(remote)) {
+                remote = immediately
+                        ? remote.cancel()
+                        : remote.update(SubscriptionUpdateParams.builder().setCancelAtPeriodEnd(true).build());
+            }
+            applyRemoteState(local, remote);
+            log.info("Admin: Stripe subscription {} {}", local.getStripeSubscriptionId(),
+                    immediately ? "cancelled" : "set to end with the current period");
+        } catch (InvalidRequestException e) {
+            if (!Integer.valueOf(404).equals(e.getStatusCode())) {
+                throw stripeFailure("end this subscription", e);
+            }
+            if (!immediately) {
+                throw ApiException.conflict(ErrorCodes.BILLING_ERROR,
+                        "Stripe doesn't know this subscription (it may belong to test mode or another account). End it now to remove the plan here.");
+            }
+            // Stripe has nothing left to charge: only the local copy still says "paid".
+            local.setStatus(SubscriptionStatus.CANCELED);
+            local.setCancelAtPeriodEnd(false);
+        } catch (StripeException e) {
+            throw stripeFailure("end this subscription", e);
+        }
+        return billingService.save(local);
+    }
+
+    /** Undoes a scheduled cancellation: the subscription renews as before. */
+    public Subscription keepSubscription(Subscription local) {
+        requireSecretKey();
+        try {
+            com.stripe.model.Subscription remote = com.stripe.model.Subscription.retrieve(local.getStripeSubscriptionId());
+            if (Boolean.TRUE.equals(remote.getCancelAtPeriodEnd())) {
+                remote = remote.update(SubscriptionUpdateParams.builder().setCancelAtPeriodEnd(false).build());
+            } else if (remote.getCancelAt() != null) {
+                remote = remote.update(SubscriptionUpdateParams.builder()
+                        .setCancelAt(com.stripe.param.common.EmptyParam.EMPTY).build());
+            }
+            applyRemoteState(local, remote);
+        } catch (StripeException e) {
+            throw stripeFailure("keep this subscription", e);
+        }
+        return billingService.save(local);
+    }
+
+    /** The customer's page in the Stripe dashboard, or null without a Stripe customer. */
+    public String dashboardUrl(String customerId) {
+        return hasText(customerId)
+                ? "https://dashboard.stripe.com/" + (isTestMode() ? "test/" : "") + "customers/" + customerId
+                : null;
+    }
+
+    public boolean isTestMode() {
+        return hasText(secretKey) && secretKey.contains("_test_");
+    }
+
+    public boolean hasWebhookSecret() {
+        return hasText(webhookSecret);
+    }
+
+    private void requireSecretKey() {
+        if (!hasText(secretKey)) {
+            throw ApiException.unavailable(ErrorCodes.BILLING_NOT_CONFIGURED,
+                    "Stripe isn't set up on this server, so the subscription can't be changed from here.");
+        }
+    }
+
+    private static boolean isOver(com.stripe.model.Subscription remote) {
+        return "canceled".equals(remote.getStatus()) || "incomplete_expired".equals(remote.getStatus());
     }
 
     private String ensureStripeCustomer(AppUser user, Subscription sub) {

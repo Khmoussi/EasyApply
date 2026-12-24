@@ -34,7 +34,7 @@ public class BillingController {
     }
 
     @GetMapping("/usage")
-    public UsageDto usage(@CurrentUser AppUser user) {
+    public UsageDto usage(@CurrentUser(allowSuspended = true) AppUser user) {
         return billingService.getUsage(user);
     }
 
@@ -55,7 +55,7 @@ public class BillingController {
     }
 
     @PostMapping("/portal")
-    public Map<String, String> portal(@CurrentUser AppUser user) {
+    public Map<String, String> portal(@CurrentUser(allowSuspended = true) AppUser user) {
         rateLimiter.check("portal", user.getId(), 20, Duration.ofMinutes(10));
         return Map.of("url", stripeBillingService.createPortalSession(user));
     }

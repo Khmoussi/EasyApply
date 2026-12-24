@@ -2,8 +2,10 @@ package com.example.EasyApply.auth;
 
 import com.example.EasyApply.Services.UserAccountService;
 import com.example.EasyApply.common.ApiException;
+import com.example.EasyApply.common.ErrorCodes;
 import com.example.EasyApply.domain.AppUser;
 import org.springframework.core.MethodParameter;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.user.OAuth2User;
@@ -37,6 +39,12 @@ public class CurrentUserArgumentResolver implements HandlerMethodArgumentResolve
         if (auth == null || !auth.isAuthenticated() || !(auth.getPrincipal() instanceof OAuth2User principal)) {
             throw ApiException.unauthorized("Sign in with Google to continue.");
         }
-        return userAccountService.resolve(principal);
+        AppUser user = userAccountService.resolve(principal);
+        CurrentUser annotation = parameter.getParameterAnnotation(CurrentUser.class);
+        if (user.isSuspended() && (annotation == null || !annotation.allowSuspended())) {
+            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCodes.ACCOUNT_SUSPENDED,
+                    "Your account is suspended. Contact support if you think this is a mistake.");
+        }
+        return user;
     }
 }

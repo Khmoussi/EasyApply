@@ -4,6 +4,8 @@ package com.example.EasyApply.common;
 public final class ErrorCodes {
 
     public static final String UNAUTHENTICATED = "UNAUTHENTICATED";
+    public static final String FORBIDDEN = "FORBIDDEN";
+    public static final String ACCOUNT_SUSPENDED = "ACCOUNT_SUSPENDED";
     public static final String NOT_FOUND = "NOT_FOUND";
     public static final String VALIDATION_FAILED = "VALIDATION_FAILED";
     public static final String MALFORMED_REQUEST = "MALFORMED_REQUEST";
@@ -32,6 +34,9 @@ public final class ErrorCodes {
     public static final String NO_BILLING_ACCOUNT = "NO_BILLING_ACCOUNT";
 
     public static final String CAMPAIGN_STATE = "CAMPAIGN_STATE";
+
+    /** An admin action that doesn't fit the account's current state (e.g. giving a plan the customer already pays for). */
+    public static final String ADMIN_CONFLICT = "ADMIN_CONFLICT";
 
     private ErrorCodes() {
     }
